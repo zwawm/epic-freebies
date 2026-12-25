@@ -47,10 +47,12 @@
 | 自动登录 | 自动完成 Epic 账号登录 |
 | 自动发现周免 | 拉取并识别当周可领取游戏 |
 | 自动领取 | 自动进入商品页并完成结账流程 |
+| 移动端周免 | 可选领取 Android / iOS 端周免，两个开关独立、默认关闭 |
 | 领取结果通知 | 可选发送 Telegram / WXPush（微信）运行摘要 |
 | 多账号支持 | 可选；不配置时保持原有单账号行为 |
 | 验证码处理 | 支持登录验证码和 checkout 二次安全校验 |
-| 定时执行 | 默认每周四晚通过 GitHub Actions 运行一次，可自行调整 |
+| 定时执行 | 默认太平洋时间每周四 08:20 运行。12 月和 1 月可开启[假日每日领取](.github/workflows/README.md)（`EPIC_HOLIDAY_DAILY=true`） |
+| 聚合领取 | 可选：把本周多个周免拼成一次结账（实验性，默认关闭） |
 
 ---
 
@@ -136,6 +138,17 @@ Fork 之后先打开自己仓库的 `Actions` 页面，进入 `Epic Awesome Game
 WXPush 与 Telegram 相互独立、可同时启用。受微信模板消息限制（标题字段约 20 字、不支持换行），WXPush 标题为单行浓缩摘要，直接带上关键计数（如 `Epic 周免领取:新领2/共7款`、部分失败时 `Epic 周免领取:新领2 失败1`、全部失败时 `Epic 周免领取失败:原因…`）；正文为完整的纯文本游戏清单（运行状态、本周游戏、本次新领取等分区）。微信原生弹窗通常只显示正文开头约 20 字，点开模板消息会跳转到 wxpush 的 `/skin` 页查看完整清单；若你的微信模板内容字段属严格类型，超长正文可能导致整条发送失败（仅记日志、不影响领取任务），可改用 Telegram 接收完整摘要。WXPush 发送失败不会影响领取任务；未配置时保持现有行为。
 
 如果共享云 IP 导致 hCaptcha 风控明显加重，可选配置 `BROWSER_PROXY` Secret。支持 `http://用户名:密码@主机:端口`、`https://...`、`socks4://...` 和 `socks5://...`；未配置时浏览器网络路径保持不变。代理质量、可信度和费用由使用者自行负责。
+
+如果还想领取 Epic 移动端（Android / iOS）的本周免费游戏，在 `Variables` 里额外配置：
+
+| 配置名 | 示例值 | 说明 |
+| --- | --- | --- |
+| `EPIC_MOBILE_ANDROID` | `true` | 开启 Android 端周免领取，默认 `false` |
+| `EPIC_MOBILE_IOS` | `true` | 开启 iOS 端周免领取，默认 `false` |
+
+两个开关可以独立设置。[Epic 官方移动端说明](https://store.epicgames.com/mobile/?lang=en-US)列出了各地区的商店安装支持情况。能安装商店或打开商品页不代表当前账号能领取该商品；启用 iOS 前建议先用自己的账号手动确认。
+
+同一个游戏的 PC / Android / iOS 版本是独立商品，需要分别领取；移动端商品可能在独立页面结账，而不是在商品页内弹出购买窗口。
 
 如果你使用 `GLM`，建议先按下面这组填写：
 
@@ -229,6 +242,20 @@ user3@example.com:password3
 - 当前 `EPIC_TOTP_SECRET` 仍是全局配置，适合同一验证器密钥，或只给其中一个账号开 TOTP 的场景；按账号拆分 TOTP 还不支持。
 - 多账号是在同一个任务里顺序执行的，账号越多耗时越长。工作流超时时间可以通过仓库变量 `JOB_TIMEOUT_MINUTES` 调整（默认 60 分钟），账号较多时建议调大。
 
+### 聚合领取（可选，实验性）
+
+如果本周有多个免费 SKU（PC 与移动端都算），可以开启聚合领取：程序先逐个打开商品页确认可以领取，再把它们拼成**一次结账** —— 至多解一次验证码、只产生一笔订单（通常也只收到一封收据邮件）。
+
+| 配置名 | 示例值 | 说明 |
+| --- | --- | --- |
+| `EPIC_AGGREGATE_CLAIM` | `true` | 开启聚合领取，默认 `false`（关闭时与逐条领取完全一致） |
+
+注意事项：
+
+- **已拥有的 SKU 会被自动跳过**：Epic 的结账接口只要遇到一件已拥有的商品就会整单拒绝（`offers_ownership_unsatisfied`），所以拼单前必须逐个商品页确认按钮是 `Get` / `Add to Cart`。
+- 任何环节失败（商品页读不到按钮、结账页没就绪、确认状态没等到）都会自动回退成逐条领取，最终结果与不开启时一致，只是多花一点时间。
+- 这是实验性功能：目前只在自托管环境验证过两个移动端 SKU 一次结单成功，三个及以上 SKU 的组合仍在验证中。
+
 ### 3. 手动运行一次
 
 - 进入 `Actions` 页面。
@@ -317,6 +344,8 @@ All week-free games are already in the library
 4. 执行 `ENABLE_APSCHEDULER=false uv run app/deploy.py`
 
 `.env`、`.venv`、`app/volumes/` 都已经被 `.gitignore` 忽略，不会被提交到 GitHub。
+
+本地移动端开关与 Actions Variables 同名，但必须传入进程环境。例如：`EPIC_MOBILE_ANDROID=true ENABLE_APSCHEDULER=false uv run app/deploy.py`。如果开关仅写在 `.env`，请用 `ENABLE_APSCHEDULER=false uv run --env-file .env app/deploy.py` 显式加载并只运行一次。
 
 > [!TIP]
 > 如果你的密码或 API Key 含有 `$`、`\`、`#`、`` ` `` 等字符，请用单引号包起来，例如 `EPIC_PASSWORD='abc$def'`，避免 `python-dotenv` 把 `$xxx` 当成变量插值丢失字符。GitHub Actions Secrets 不受此影响。

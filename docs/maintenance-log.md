@@ -1414,3 +1414,239 @@
   - 限流仍先发送包含失败原因的摘要，再返回 `rate_limited` 正常结束；不会把限流记为领取成功，其他领取异常仍保持失败。未改动登录、hCaptcha、浏览器或 checkout 业务逻辑，保留 `master` 的 `70354be` 浏览器修复。
   - 对最新 PR 代码完成静态复审，并核对 WXPush 上游 `/wxsend` 响应协议；Ruff、Black、Python 语法、工作流 YAML 和 `git diff --check` 检查通过。
   - 按仓库规则，本轮未执行测试或真实微信投递。新增文件包含 29 个测试定义，但仍缺少发送异常、双渠道调度及限流返回值的集成回归覆盖；不能将此前浏览器修复的 70 项测试结果视为本 PR 的验证结果。
+
+### 2026-11-01 修正订单历史核对按 namespace 匹配导致的跨平台误判
+
+- 现象：
+  - 同一款游戏的 PC / Android / iOS SKU 共享同一个 `namespace`。`_is_promotion_in_order_history()` 用 `item.namespace == promotion.namespace or item.offerId == promotion.id` 判断「是否已领取」，只要 `namespace` 命中就直接返回 `True`。
+  - 因此只领到其中一个平台时，其余平台会被误判为已拥有。2026-10-24 实跑复现：iOS 的提交因验证码超时实际失败，却被 Android 的订单记录判成已领取，日志打印「Promotion confirmed via order history」，但商品页仍显示 `Get`、也没有收到订单邮件。
+- 根因判断：
+  - `namespace` 标识的是「哪一款游戏」（PC 与移动端 SKU 共用），`offerId` 才标识「哪一个平台的哪一个售卖单元」。用 `namespace` 做拥有判定等于跨平台混用，OR 关系让误判概率进一步放大。
+  - 这个判定同时用于即时结账后的收尾复核，误判会直接吞掉「其实没领到」的失败，比漏领更难排查。
+- 改动文件：
+  - `app/services/epic_games_service.py`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - 改为 `offerId` 优先精确匹配；仅当 `promotion` 拿不到 `offerId` 时才退回 `namespace` 兜底，保持对旧数据的兼容。
+  - 验证：修复后同一账号里「Android 已领、iOS 未领」的状态不再被判成已拥有；重新提交 iOS 后成功到账（订单历史出现对应 `offerId`、商品页 `In Library`、收到 Epic 订单邮件）。
+  - 纯判据修正，不改动领取、结账、验证码流程；按仓库规则未运行测试；`py_compile` 与 `git diff --check` 通过。
+
+### 2026-10-22 修正商品页购买按钮识别与「已拥有」误判
+
+- 现象：
+  - 商品页找不到购买按钮时，代码会退化成「整页文本扫描 `owned_markers`」，一旦命中就当作已拥有直接跳过。
+  - 慢速线路（实测出口约 100 KB/s）上商品页 hydration 慢，`Get` 按钮常常晚几秒才渲染出来，整页扫描随即命中 `UNAVAILABLE` / `COMING SOON`。
+  - 2026-10-21 的一次运行里，两款从未领取过的周免（`Bad Cheese`、`Agent A: A puzzle in disguise`）都被记录成 `Game already claimed / already in library (page text scan)` 跳过；但订单历史里没有它们，用户书库里也没有。
+  - Epic 商店改版后，商品页购买按钮的 `data-testid="purchase-cta-button"` 已不再出现，实测整页只剩 `ldesc` / `picture` / `teaser-ratings` / `video-rating-overlay` 四个 testid，真实结构是 `button.sidebarBuyButton`。
+- 根因判断：
+  - `page.locator("body").text_content()` 返回的是 DOM `textContent`，**包含 `<script>` 内容**。Epic 商品页内嵌一整本 i18n 字典，含 `Unavailable` / `Coming Soon` / `Add to Library` 字样，于是任何商品页都会命中 `owned_markers`，该分支等于永远返回「已拥有」。
+  - CTA 不可见时没有给 hydration 留时间，把「还没渲染出来」直接当成「页面里没有购买按钮」。
+  - 购买 CTA 选择器只覆盖旧版 testid，页面结构变化后找不到按钮，进一步把这个流程推向文本兜底。
+- 改动文件：
+  - `app/services/epic_games_service.py`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - 新增 `PURCHASE_CTA_SELECTORS`（新版 `sidebarBuyButton` 优先，保留旧 `purchase-cta-button`，再按 `Get` / `Add to Cart` / 中文文案兜底）与 `_find_purchase_cta()`；`_purchase_button_text()`、`_goto_product_page()` 的部分加载判定、`add_promotion_to_cart()` 三处统一改用它。
+  - CTA 不可见时先 `wait_for(state="visible", timeout=12000)`，仍然不可见才进入文本兜底。
+  - 文本兜底从 `text_content()` 改为 `inner_text()`，命中时记录命中的 marker 并把整页 HTML 落盘，便于事后区分「真已拥有」与「没加载完」。
+  - `purchase_debug` 除 `.png` / `.txt` 外新增 `<reason>-<stamp>.html`（`page.content()`），选择器失效时可直接核对真实 DOM。
+  - 跳过语义保持不变：真正已拥有或被禁用的游戏仍会被跳过，只是不再靠整页文本误判。
+  - 按仓库规则未执行测试；改动后 `py_compile`、行宽与 `git diff --check` 复核通过。
+
+### 2026-11-01 修正「会话已失效却判定已登录」导致的空转
+
+- 现象：
+  - 使用持久化浏览器 profile（官方 docker 方式挂载 `./volumes`，会话跨运行复用）时，诊断日志一直显示 `Epic Games is already logged in`，但随后每个周免商品点击 `Get` 都被重定向到 `/id/login/switch-account`，页面上出现登录浮层（class 含 `_takeover_`）拦截所有点击。
+  - 每款商品要消耗 4 种点击策略约 4 分钟，整轮十几分钟才在收尾复核时报错，且报错信息完全指不到「未登录」这个根因。
+- 影响范围（为什么仓库自带的 CI 测不出来）：
+  - 仓库的 GitHub Actions workflow 不缓存 `app/volumes/user_data`，每次运行都是全新 profile，因此每次都会真登录一次，不会触发该路径。
+  - 官方 `docker-compose.yml` 自托管部署会挂载 `./volumes`，浏览器 profile 与账号会话跨运行复用；周免一周一次，两次运行的间隔远超账号层 auth 的 8h / 24h 寿命，所以自托管用户基本**每周必然**命中。
+  - 同一份代码在本机直接 `uv run`（`app/volumes` 同样持久化）也会命中。
+- 根因判断：
+  - `EpicAuthorization.invoke()` 只凭 `egs-navigation@isloggedin == "true"` 判定已登录。该标志反映的是商店 token，而商店 token 由 refresh token 在每次页面加载时自动续期（实测 `EPIC_EG1` 寿命 8 小时且滑动续期、`REFRESH_EPIC_EG1` 一年），账号层 `EPIC_AUTH_*` 才是 8 小时 / 24 小时后失效的那一层。因此失效的会话永远不会触发重新登录。
+  - `EpicAgent._check_orders()` 忽略 `_sync_order_history()` 的返回值：探测失败（拿到登录页 HTML 而不是 JSON）被当成「一条拥有记录都没有」，于是已拥有的周免被重新走一遍领取流程。
+- 改动文件：
+  - `app/services/epic_authorization_service.py`
+  - `app/services/epic_games_service.py`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - `invoke()` 在 `isloggedin == "true"` 之后用订单历史接口复核账号会话（一次导航，约 2 秒），不通过则回到原有 `_login()` 走一次真登录；复核失败会重试一次，避免网络抖动逼出多余登录。不新增任何登录入口。
+  - `_check_orders()` 在订单历史探测失败时立即抛出 `EpicSessionExpiredError`，并把现场证据（截图、当前 URL、页面文本）落盘到 `runtime/purchase_debug/session_probe_failed-*`，便于事后区分「会话失效」与「接口临时故障」。
+  - 真机验证（自托管 Docker + 持久化 profile）：修复前同一失效 profile 下判定「已登录」后 3 款商品全部空转；修复后日志先出现 `Store reports a logged-in session but the order-history probe rejected it; forcing a fresh login`，随后 `Login success` 并正常领取成功、进程 exit 0，全程 6 分 47 秒，无需人工清理 cookie。
+  - `.env` 与 GitHub Actions 配置未改动；Actions 每次全新 profile 会真登录，行为不受影响。
+  - Ruff（该文件 52 项既有告警）与 Black（两个文件原本就需要重排）结果与改动前基线完全一致，未引入新的静态检查问题；`python -m py_compile` 通过。按仓库规则未运行测试。
+
+### 2026-11-07 修正「全新 profile 登录后商店会话缺失」导致 GitHub Actions 必然失败
+
+- 现象：
+  - 在 GitHub Actions（hosted runner，每次都是全新浏览器 profile）运行 `app/deploy.py` 时，账号层登录成功（`Login success`、`Right account validation success`），但商店页面 `//egs-navigation@isloggedin` 始终是 `false` 或读不到（连续 `Timed out while waiting for //egs-navigation during auth check`），截图里商店页头仍是 `Sign in`。
+  - 认证阶段被 `_ensure_store_session_ready()` 的订单历史兜底判成成功，紧接着 `_should_ignore_task()` 在领取页再次读到 `isloggedin=false`，报 `❌ context cookies is not available`，随后抛出 `RuntimeError: Epic Games session cookies are unavailable after authentication`，整轮失败。
+  - 实测 Actions run 42355705920 两次运行在同一行失败（耗时 636 秒、305 秒），失败点完全一致，属于确定性失败而非验证码偶发。
+  - 实测 Actions run 42355705920 两次运行在同一行失败（耗时 636 秒、305 秒），失败点完全一致，属于确定性失败而非验证码偶发。
+  - 按「点商店 Sign in」思路修一版后重跑（run 42361822421）：衔接代码确实被执行，但日志停在 `Store sign-in hand-off skipped | Sign in control is unavailable`——全新 profile 下商店页头在等待窗口内根本没渲染出 `Sign in` 控件，因此该入口不可靠。
+- 影响范围：
+  - 只影响全新浏览器 profile 的场景（GitHub Actions、全新 Docker volume）。使用持久化 profile 的自托管部署已有 `EPIC_EG1`，不受影响。
+  - 该问题不是本分支此前改动引入的：上游 `master` 同样复现，上游 issue #30 记录的就是同一条失败链。
+- 根因判断：
+  - 账号门户登录只完成了 `client_id=007c0bfe154c4f5396648f013c641dcf`（账号门户）的 OAuth，整条流程从未发起商店 client `875a3b57d3a640a6b7f9b4e883463ab4` 的 OAuth，因此商店 token `EPIC_EG1` 不可能被签发。
+  - 启动商店 OAuth 的入口是商店页头的 `Sign in` 链接；账号已登录时它会先落到 `/id/login/switch-account` 账号选择页，点一下已记录的账号行才会带 code 回跳商店并签发 `EPIC_EG1`。
+  - 探针实测（自托管 profile 副本，删掉 `EPIC_EG1`/`REFRESH_EPIC_EG1` 复现该状态）：点 `Sign in` 后 3 秒进入 `switch-account`，点账号行 6 秒回跳商店，再过 2 秒 `isloggedin=true`，新增 `EPIC_EG1`、`REFRESH_EPIC_EG1`、`refreshTokenExpires`、`bearerTokenHash`，从点击到会话建立约 8 秒。
+  - 因此衔接不必依赖页头控件：`Sign in` 链接指向的 SSO 端点本身可以直连。探针实测（自托管 profile 副本，删掉 `EPIC_EG1`/`REFRESH_EPIC_EG1` 复现该状态）：直接打开 `https://www.epicgames.com/id/login/switch-account?lang=en-US&redirect_uri=...&client_id=<商店 client>`，账号选择页约 20 秒内渲染出账号行，点选后 6 秒回跳商店，随后 `isloggedin=true`，新增 `EPIC_EG1`、`REFRESH_EPIC_EG1`、`refreshTokenExpires`、`bearerTokenHash`。
+- 改动文件：
+  - `app/services/epic_authorization_service.py`
+- 处理结果：
+  - 新增模块级常量 `URL_STORE_SSO`：即商店 `Sign in` 按钮实际跳转的 SSO 端点（`redirect_uri` 指向免单页、`client_id` 为商店 web client），便于在商店页整页未渲染时直接访问，不必依赖页头控件。
+  - 新增 `_establish_store_session()`：先打开 `URL_STORE_SSO`，等待 `/id/login/switch-account` 账号选择页点选已记录的账号（多账号时按 `EPIC_EMAIL` 域名收窄），再轮询 `isloggedin` 直到 `true`。任一环不满足即返回 `False`，不影响已登录 profile 的正常路径。
+  - `_ensure_store_session_ready()` 在两处调用它：读到 `isloggedin=false` 时先尝试衔接，失败再抛出原有错误；`//egs-navigation` 读不到时先尝试衔接，再回退到原有的订单历史探测。
+  - 自托管（持久化 profile）路径不变：`isloggedin` 已为 `true` 时在第一步直接返回，不会额外点击或导航。
+  - Ruff（该文件 10 项既有告警）与 Black 检查结果与改动前基线一致，未引入新的静态检查问题；`python -m py_compile` 通过。按仓库规则未运行测试；Actions 端到端验证需在 fork 的全新 profile 上重跑确认。
+
+### 2026-11-15 修复结账"安全校验"幽灵面板导致领取流程空转失败
+
+- 现象：
+  - 2026-11-14 自托管 Docker（全新 profile）运行，本周免费游戏 `Knightica` 的 PC / Android / iOS 三个 SKU 全部卡在结账安全校验：`Checkout security check detected - starting solve loop` 之后共 46 次 solve attempt，`follow-up outcome after attempt N: security` 46/46，`Cannot find a valid challenge frame` 45 次，最终 `RuntimeError: Failed to confirm claim flow for promotions`（`collect_weekly_games:2233`）。
+  - GitHub Actions（2026-11-07 运行）表现相同，可稳定复现。
+- 影响范围：
+  - 结账弹窗内的 hCaptcha 处于错误或未渲染状态时无法完成领取；与网络、IP 无关（自托管家宽 `14.120.x` 与 runner `57.154.167.x` 表现一致）。
+  - 不影响已有登录态、商店会话衔接与免费游戏发现。
+- 根因判断：
+  - `_is_checkout_security_check_visible()` 只要文本或 hCaptcha iframe "存在"就判定"仍在验证"：结账弹窗常驻一段隐藏兜底模板（`One more step` / `Please complete a security check to continue` / `Session ID …` / `TRY AGAIN`），并且约 300x74 的勾选框 iframe 会命中 `_visible_hcaptcha_frame_urls()`（默认阈值仅 160x40）。
+  - 此时题面其实从未加载（`challenge-view` 内无可见 `<img>`，`Add to library` 已可见，调试抓取到的 hCaptcha frame 文本只有 `Please try again. / Verify / EN`），于是流程反复对一个不存在的题目发起求解，直到超时。
+- 改动文件：
+  - `app/services/epic_games_service.py`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - 新增 `_visible_hcaptcha_challenge_frame_urls()`（250x200 阈值，排除勾选框控件）、`_checkout_submit_visible()`（跨 frame 检查 `Add to library` / `Place Order`）、`_any_challenge_view_visible()`（要求 `challenge-view` 内 `<img>` 可见）。
+  - `_is_checkout_security_check_visible()` 在"无挑战尺寸 iframe + 提交按钮可见 + 无已渲染题面"时判定为已清除并记录 `treating the security check as cleared`；真实题面仍走原有 solve loop，行为不变。
+  - 2026-11-15 14:00 在自托管冷 profile 上以该补丁重跑：`treating the security check as cleared` 出现 14 次，`Checkout security check solved into checkout` 后正常下单，最终 `🎉 Confirmed 3 instant claim(s)`，三个 SKU 均产生订单并收到邮件；未打补丁的 2026-11-14 对照运行在同一路径空转 46 次后失败。
+  - Ruff 与 master 基线一致（42 项，无新增）、Black 新增区域无差异、`py_compile` 通过、`git diff --check` 干净；按仓库规则未执行测试。
+
+### 2026-10-24 新增移动端限免（Android / iOS）领取
+
+- 现象：
+  - Epic 每周除 PC 限免外还提供一款移动端限免，Android 与 iOS 是同一款游戏的两个独立商品页；本项目只读 PC 的 `freeGamesPromotions`，移动端条目从不参与领取。
+- 根因判断：
+  - PC 的 promotion 接口不包含移动端条目，移动端目录只出现在移动端店铺首页接口（`egs-platform-service.store.epicgames.com/api/v2/public/discover/home?platform=android|ios`）。
+  - 该接口拒绝纯 HTTP 客户端（实测 403），必须借已打开的 store 页面上下文发请求。
+  - 移动端商品页（`/p/<slug>-android-<hash>`、`/p/<slug>-ios-<hash>`）的结账链路与 PC 同构，桌面网页即可 0 元领取，不需要模拟器或手机。
+- 改动文件：
+  - `app/services/epic_mobile_service.py`（新增）
+  - `app/services/epic_games_service.py`
+  - `.env.example`
+  - `.github/workflows/epic-gamer.yml`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - 新增 `epic_mobile_service`：读取 `EPIC_MOBILE_ANDROID` / `EPIC_MOBILE_IOS`（默认 false，互不影响），在店铺页面上下文里发现当期限免的移动端商品，转换为 `PromotionGame` 追加到待领列表；所有异常在模块内部兜底，失败时退化为只领 PC。
+  - `EpicAgent._check_orders()` 增加一次注入调用，商品页前缀复用既有 `URL_PRODUCT_PAGE`（en-US）；标题追加 `(Android)` / `(iOS)` 以区分同一款游戏的两个 SKU。
+  - 注入点为什么选 `_check_orders()` 而不是 `collect_weekly_games()`：PC 限免全部已拥有时，`collect_epic_games()` 会在调用 `collect_weekly_games()` 之前就打印 “All week-free games are already in the library” 并提前返回，挂在后者的逻辑永远不会执行（2026-10-24 实跑复现）。
+  - 结账、验证码求解、订单历史核对全部复用既有流程，未改动任何判据。
+  - 两个开关默认关闭，关闭时行为与改动前一致；GitHub Actions 通过仓库 Variables 透传，未开启时同样无影响。
+  - 发现请求必须在 `store.epicgames.com` 同源页面里发出：注入点执行时页面可能停在 `accounts.epicgames.com`（订单历史就是直接跳转到原始 JSON 接口），此时页面内 `fetch` 被 CORS 拒绝、`page.request` 被 Cloudflare 403；模块内检测当前域名，必要时临时开一个 store 页做发现，用完即关。
+  - 判重必须按 `offerId` 而不是 `namespace`：同一款游戏的 PC 与移动端 SKU 共享同一个 sandbox/namespace，按下发回来的 `sandboxId` 判重会把没领过的移动端 SKU 误判成「已拥有」（2026-10-24 实跑复现）。
+  - 跨平台判重（同一 namespace 下 PC / Android / iOS 被误判为已拥有）不在此 PR 范围内，另见独立修复 PR。
+  - 已知限制：Android 商品全球可领，iOS 商品 Epic 仅面向欧盟区域提供，非欧盟账号可能在结账时被拒；因此 iOS 开关默认关闭，需先人工验证再开启。
+  - 按仓库规则未执行测试；`py_compile`、`ruff`、`black -C -l 100`、`git diff --check` 复核通过。
+
+
+## 2026-11-27
+
+### 安全加固、CI 恢复、配置报错修复与社区 PR 合并收口（Refs #30, #31, #39, #41, #42, #43；合入 PR #33, #34, #37, #38）
+
+- 现象：
+  - **#41（高危凭据泄露 + 误报已拥有）**：运行异常时 Loguru 默认 `diagnose=True` 展开堆栈局部变量，导致 Epic 账号、密码或 API Key 以明文落盘至控制台及日志产物；商品页未定位到购买按钮或按钮被禁用时，仍可能通过整页文本扫描或无证据 disabled 误报为“已拥有”并跳过。
+  - **#31（购物车与结账资金安全）**：旧版 `_empty_cart()` 会自动点击 `Move to wishlist` 改动用户原有购物车，且即时结账/购物车结账提交前未强制校验结账面板可见总价是否为 0。
+  - **#39 / #42（Actions 必挂）**：GitHub Actions `ubuntu-latest` 迁移至 Ubuntu 26.04 后，锁定的 Playwright 1.53 拒绝在 `ubuntu26.04-x64` 安装 Firefox，工作流在依赖准备阶段即失败。
+  - **#43（GLM 配置报错误导）**：配置 `LLM_PROVIDER=glm` 但 `GLM_API_KEY` 未填或误填至 GitHub Variables 时，父类 `AgentConfig.validate_api_key` 在导入 `settings` 时即抛出 `GEMINI_API_KEY is required`，掩盖真实配置问题，也导致无环境变量时本地 `pytest` 无法收集。
+  - **#30（Camoufox 新版本属性报错 + GLM 点选格式变体 + 并发响应竞争）**：新下载的 Camoufox 二进制移除 `navigator.appCodeName` 后，`camoufox 0.4.11` 抛出 `UnknownProperty` 且未触发降级；GLM 点选偶发返回拆分字符串列表 `["(533", "508)", ...]` 导致 schema 校验失败；空 `/checkcaptcha/` 回调存在与已入队 `pass` 竞争风险。
+  - **PR 集成与细节缺口**：合并 PR #33、#34、#38、#37 后，发现 PR #34 中 `EpicAgent._check_orders()` 调用了不存在的 `self._capture_purchase_debug`、`EpicAuthorization` 与 `epic_totp_service` 中残留 3 处 Playwright 1.53 不兼容的 `is_visible(timeout=...)`、PR #33 的 12 秒渲染等待只等待首个选择器，以及 PC 订单去重尚未与 PR #36 统一为 `offerId` 优先。
+- 根因判断：
+  - Loguru 默认开启变量诊断且缺少全局敏感信息脱敏；异常堆栈直接输出局部变量与原始错误消息。
+  - 结账流程缺少针对非免费购物车与非零总价的硬护栏，拥有判定过度依赖宽泛文本匹配。
+  - `EpicSettings` 未覆盖父类 `AgentConfig` 的必填 `GEMINI_API_KEY` 字段校验器；工作流使用浮动的 `ubuntu-latest` 且未设置同仓库并发互斥组。
+  - `camoufox.utils.validate_config` 对已废弃指纹属性直接抛错；部分旧代码仍向 Playwright 1.53 的 `Locator.is_visible()` 传入 `timeout`。
+- 改动文件：
+  - `app/utils.py`
+  - `app/deploy.py`
+  - `app/settings.py`
+  - `app/services/browser_context.py`
+  - `app/services/epic_authorization_service.py`
+  - `app/services/epic_totp_service.py`
+  - `app/services/epic_games_service.py`
+  - `app/services/epic_mobile_service.py`（来自 PR #37）
+  - `app/extensions/llm_adapter.py`
+  - `app/extensions/hcaptcha_adapter.py`
+  - `.github/workflows/epic-gamer.yml`
+  - `.env.example`（来自 PR #37）
+  - `.gitignore`
+  - `tests/test_log_redaction.py`（新增）
+  - `tests/test_settings_config.py`（新增）
+  - `tests/test_mobile_and_session.py`（新增）
+  - `tests/test_checkout_state_machine.py`
+  - `tests/test_browser_context.py`
+  - `tests/test_glm_adapter.py`
+  - `tests/test_hcaptcha_adapter.py`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - **日志与凭据安全（#41）**：全量日志输出流（stdout、`runtime.log`、`error.log`）统一设置 `diagnose=False`、`backtrace=False`，通过标准库 `traceback.format_exception` + `redact_sensitive_text()` 对消息与异常堆栈进行双重脱敏（密码、多账号凭据、API Key、TOTP、代理密码、Telegram/WXPush Token 替换为 `***`，邮箱打码）；启动配置日志中对 `EPIC_EMAIL` 打码，并在浏览器启动前做账号与 LLM 凭据完整性校验。
+  - **购买按钮与严格拥有判定（PR #33 + #41）**：`_find_purchase_cta()` 在 12 秒等待期内轮询全部候选选择器；彻底移除整页文本扫描跳过逻辑与无证据 disabled 跳过逻辑，找不到按钮或无所有权文本的禁用按钮仅在订单历史存在对应 `offerId` 时视为已拥有，否则落盘证据并记为未确认失败。
+  - **购物车保护与 0 元结账护栏（#31）**：新增 `EpicUnsafeCheckoutError`；购物车结账前只读检查全部商品卡，发现任意非免费商品立即保留原购物车不动并中止，不再点击 `Move to wishlist`；即时结账与购物车结账提交前均强制校验可见 0 元总价或 `THIS IS FREE`，否则阻断点击并落盘。
+  - **CI 与配置（#39 / #42 / #43）**：工作流固定 `runs-on: ubuntu-24.04`，采纳 PR #27 的 `concurrency` 互斥组防止同账号并发认证，并完善 Actions 失败摘要分类与最近脱敏错误行展示；`EpicSettings` 覆写 `validate_api_key` 允许空值，由 `llm_configuration_error` 输出明确的 Secrets/Variables 配置诊断。
+  - **运行时与 PR 收口（PR #34 / #37 / #38 / #30）**：修正 PR #34 中 `self.epic_games._capture_purchase_debug` 调用路径与多账号选择器匹配优先级；PC 订单预检同步改为 `offerId` 优先匹配；清理 3 处 `is_visible(timeout=...)`；为 Camoufox 增加 `UnknownProperty` 属性过滤保护与降级识别；GLM 点选兼容拆分元组字符串列表；`hcaptcha_adapter` 为 `/checkcaptcha/` 处理增加按实例加锁与已入队 `pass` 保护（不整体合入存在冲突与回归风险的 PR #27）。
+  - **验证结果**（经用户授权运行本地单元测试）：在无任何 API Key 的干净环境下执行 `EPIC_BROWSER_SMOKE=1 .venv/bin/python -m pytest -q`，全部 **128 passed**（含脱敏测试、0 元/购物车护栏、配置测试、移动端/会话测试，以及 Playwright Firefox 与 Camoufox 本地离线 HTML 浏览器 Smoke 测试）；`scripts/check_hcaptcha_contract.py`、`ruff check`、变更文件 `black --check -C -l 100`、`py_compile`、workflow YAML 校验和 `git diff --check` 全部通过。未执行线上真实 Epic 账号登录与 hCaptcha 求解，需推送后或本地配置 `.env` 进行端到端验证。
+
+### 2026-12-10 修复运行产物因缓存目录名被拒绝上传（#47 / PR #48）
+
+- 现象：Actions run `46435882103` 的领取步骤成功，但 `Upload runtime artifacts` 因路径包含 `?` 而失败。
+- 根因判断：`hcaptcha-challenger` 的 `create_cache_key()` 在处理挑战 payload 时直接使用题目文本作为目录名，未应用无 payload 分支已有的清理规则。
+- 改动文件：`app/settings.py`、`docs/maintenance-log.md`。
+- 处理结果：只对传给上游路径生成函数的题目文本清理非法字符，额外处理双引号和回车；清理后的空字符串或点目录使用固定名称。保留原始 payload 序列化、原有上传范围及领取行为，不新增凭据读取或日志。静态核对了依赖实现与 GitHub 产物路径规则；未执行测试或重新运行 Actions。
+
+### 2026-12-10 补充移动端周免的配置说明（PR #46）
+
+- 现象：移动端周免开关已存在，但中英文 README 未介绍；示例中 iOS 仅限欧盟的说法也已过时。
+- 根因判断：移动端服务直接读取进程环境，应用的 `.env` 设置加载不会导出这两个开关；商店安装支持地区也不能直接用于判断具体商品的领取资格。
+- 改动文件：`README.md`、`README.en.md`、`.env.example`、`docs/maintenance-log.md`。
+- 处理结果：说明 Actions Variables 和本地进程环境的设置方式，以及两个开关默认关闭、不同平台需分别领取。iOS 地区说明改为引用 Epic 官方页面，建议用户先核实自己账号的领取资格。只改文档和配置注释，未改变运行逻辑；静态核对配置名及命令，未执行领取或测试。
+
+### 2026-12-13 调整周免时区并支持可选的假日每日任务
+
+- 现象：冬季每周四 UTC 15:20 比常规刷新早 40 分钟，每周一次也会错过短期限免。
+- 根因判断：固定 UTC 时刻不随太平洋时间切换，原计划只覆盖周四。
+- 改动文件：`.github/workflows/epic-gamer.yml`、根目录和 `.github/workflows/` 下的 `README.md`、`README.en.md`、`docs/maintenance-log.md`。
+- 处理结果：按太平洋时间周四 08:20 调度，仓库变量 `EPIC_HOLIDAY_DAILY=true` 可在 12 月和 1 月补齐其余六天。静态核对 YAML、冬夏时差、跨年日期和手动触发条件，未执行测试或实际领取。
+
+### 2026-12-05 会话失效时先静默续期，避免每周重新登录
+
+- 现象：
+  - 自托管 Docker（挂载 `./volumes` 持久化 profile）每周运行一次，两次间隔远超会话 token 的 8h / 24h 寿命。旧行为在 `isloggedin != "true"` 时直接进入 `_login()`（邮箱密码 + hCaptcha），等于每周赌一次登录验证码：2026-12-04 那次解了 3 分 41 秒才通过，2026-11-29 那次连续 5 轮、40 分钟后认证失败退出。
+- 根因判断：
+  - 会过期的是会话 token（`EPIC_EG1` / `storeTokenExpires` 8 小时、账号门户 `EPIC_AUTH_007c0bfe` 24 小时、`EPIC_SSO` 8 小时）；`EPIC_SSO_RM`（记住我）长期有效（浏览器签发约 399 天、账号门户签发 35 天）。
+  - 只要 `EPIC_SSO_RM` 还在，走一次商店 SSO 端点（`switch-account` → 点选已记录账号）即可无密码、无验证码换回会话——这正是 `_establish_store_session()` 做的事情，但原先只有 `_login()` 成功之后才会调用它。
+  - 实测：profile 的 8h / 24h token 全部过期、仅剩 `EPIC_SSO_RM` 时，该路径 11 秒完成续期；续期后 `EPIC_EG1`、`EPIC_SSO`、`EPIC_BEARER_TOKEN` 被重新签发，订单历史接口（`www` 域）正常返回并解析出 15 条订单项。`accounts.epicgames.com` 的门户 cookie 不会被续期，领取链路不依赖它。
+- 改动文件：
+  - `app/services/epic_authorization_service.py`：`invoke()` 在进入 `_login()` 之前先调用 `_establish_store_session()`，成功后用既有订单历史探针复核；复核不通过才回退到密码登录。
+- 处理结果：
+  - 真机验证（自托管 Docker + 持久化 profile，2026-12-05 16:39）：`Epic Store session established via the store SSO endpoint` → `Epic account session verified via order history endpoint` → `Epic session restored silently via the store SSO endpoint` → `Authentication completed`，全程无 `Login success`、无验证码；整轮 74.9 秒（对照 2026-12-04 的 9 分钟），进程 exit 0。
+  - 若 `EPIC_SSO_RM` 也已过期，仍回退到原有密码登录，行为不变。
+  - 订单历史探针必须打 `www.epicgames.com`（该域认证依赖 `EPIC_SSO`）；若改成 `accounts.epicgames.com`，静默续期后会误判未登录并踢回密码登录。
+  - `python -m py_compile` 通过；按仓库规则未运行单元测试。
+
+## 2026-11-29
+### 新增「聚合领取」：把本周免费 SKU 拼成一次结账（Refs #35）
+
+- 现象：逐条领取时每个 SKU 都要独立打开商品页、点 `Get`、过结账安全校验、提交并生成一封订单邮件；一周 3 个 SKU（PC + Android + iOS）在 2026-11-15 的实测中耗时 31 分 38 秒，其中结账安全校验被触发 6 次（该次运行使用旧版上游 + 测试分支，不是当前 master）。Epic 的结账页本身支持同一 sandbox 的多个 offer 进同一张订单（`https://store.epicgames.com/purchase?offers=1-<sandboxId>-<offerId>&offers=...#/`），社区工具因此至多解一次验证码、只产生一笔订单（邮件通常也只有一封）。
+- 影响范围：Docker 自托管与 GitHub Actions 均可用，默认关闭（`EPIC_AGGREGATE_CLAIM=false`），失败自动退化回逐条领取，不改变现有默认行为。
+- 根因判断：尝试把聚合链接直接塞进既有即时结账流程时失败——`_wait_for_purchase_state()` 是为「商品页 + `webPurchaseContainer` 弹层」设计的，每轮要先等设备不支持弹窗（1 秒）、扫描整页文本、遍历 hCaptcha 子帧，25 秒预算在「独立 Checkout 页面」（`#/free-checkout`，没有 purchase iframe）上会被这些前置检查吃光，容器探测一次都没执行到（2026-11-24 日志：触发后 31.6 秒直接报 `Instant checkout never reached a checkout container`，期间没有任何 checkout 容器日志）。**具体是哪一步耗掉这 31.6 秒尚未证实**：`_visible_hcaptcha_frame_urls()` 里 `frame.frame_element()` 未传超时、以及 `_handle_device_not_supported_modal(timeout_ms=1000)` 每轮空等 1 秒，两个候选都能解释且都不打日志。因此聚合流程不复用该循环，改为就地判断聚合页自己的信号。
+- 改动文件：
+  - `app/services/epic_aggregated_service.py`（新增）
+  - `app/services/epic_games_service.py`
+  - `.env.example`
+  - `.github/workflows/epic-gamer.yml`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - 新增独立模块 `epic_aggregated_service.py`：先逐个商品页读 CTA、只保留真正的 `Get / Add to Cart`（`confirm-order` 遇到已拥有的 offer 会整单 404 `offers_ownership_unsatisfied` / `purchase_limit_error`，而订单历史接口只返回最近 10 单，早年的领取记录不在其中）→ 拼接 `purchase?offers=...#/` 链接 → 等 `Add to library` 按钮出现（聚合页真正的就绪信号）→ 复用既有零元护栏 `_assert_checkout_zero_total()` → 只有出现可见的 `challenge-view` 挑战面板才调用 `_resolve_checkout_security_check()` → 提交（三步降级：常规点击 / 强制点击 / DOM 点击；实测聚合页对常规点击有遮挡，`force-click` 才成功）→ 以订单历史首页 `offerId` 为准核账。
+  - `add_promotion_to_cart()` 在逐条循环前只加一个钩子：开关打开且待领 SKU ≥ 2 时调用聚合模块，成功则从列表里摘掉已确认的项；模块导入用 `try/except ImportError` 包裹，缺文件时行为与从前完全一致。
+  - 开关：`EPIC_AGGREGATE_CLAIM`（默认 false）。任何一步失败都只记录日志并返回空集合，由逐条流程接手，因此聚合失败不会丢掉当周领取机会。
+  - 真机验证（2026-11-29，自托管 Docker，本周 6 个 SKU）：`Bread and Fred` 单条正常下单（订单 `F2611291108417140`）；`A Tiny Sticker Tale` Android + iOS 两件由**本模块**一次结单（订单 `F2611291205414318`，一封邮件里两个游戏）；`Firestone` 三平台首次聚合被整单拒绝（PC 已在库 → 404 `offers_ownership_unsatisfied`），加入 CTA 过滤后 Android + iOS 两件一次结单（订单 `F2611291127319268`；这笔是**独立探针**直接请求同一结账 URL 得到的，用于确认「已拥有 SKU 必须剔除」的假设，不是模块自身产出）。
+  - 静态检查：`py_compile` 通过；`ruff check` 与 `master` 基线逐条一致（42 条既有告警，无新增）；`black -C -l 100 --check` 新增模块通过、主文件只保留既有重排差异；`git diff --check` 干净。
+  - 已知限制：核账只读订单历史第一页（最近 10 单），批量领取与历史订单同批出现且首页已满时以页面信号为线索；跨 sandbox 混单（多个 `namespace` 进同一张订单）未单独验证，本次实测成功的两笔订单都是同一 sandbox；3 个及以上 SKU 一次结单未成功跑过；**核账步骤在最终版本上尚未真机复跑** —— 2026-11-29 20:05 那次下单成功后旧版核账调用了不存在的方法并抛 `AttributeError`，已改为模块内自读订单历史，但修复后本周免费游戏已领完，无法复测。

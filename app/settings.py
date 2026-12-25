@@ -5,11 +5,29 @@ from pathlib import Path
 os.environ.setdefault("MPLBACKEND", "Agg")
 
 from hcaptcha_challenger.agent import AgentConfig
-from pydantic import Field, SecretStr, model_validator
+from hcaptcha_challenger.models import INV
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from extensions.hcaptcha_adapter import apply_hcaptcha_drag_patch
 from extensions.llm_adapter import apply_llm_patch
+
+# hcaptcha-challenger 0.19.0 does not sanitize the payload-branch cache key.
+_INVALID_CACHE_KEY_TRANSLATION = str.maketrans("", "", "".join(INV) + '"\r')
+
+
+class _SafeChallengePayload:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def __getattr__(self, name):
+        return getattr(self._payload, name)
+
+    def get_requester_question(self, language="en"):
+        question = self._payload.get_requester_question(language)
+        sanitized = question.translate(_INVALID_CACHE_KEY_TRANSLATION)
+        return "unknown" if sanitized in {"", ".", ".."} else sanitized
+
 
 # --- 核心路径定义 ---
 PROJECT_ROOT = Path(__file__).parent
@@ -90,6 +108,11 @@ class EpicSettings(AgentConfig):
     challenge_dir: Path = HCAPTCHA_DIR.joinpath(".challenge")
     captcha_response_dir: Path = HCAPTCHA_DIR.joinpath(".captcha")
 
+    def create_cache_key(self, captcha_payload=None, request_type="type", prompt="unknown"):
+        if captcha_payload is not None:
+            captcha_payload = _SafeChallengePayload(captcha_payload)
+        return super().create_cache_key(captcha_payload, request_type, prompt)
+
     ENABLE_APSCHEDULER: bool = Field(default=True)
     TASK_TIMEOUT_SECONDS: int = Field(default=900)
     AUTH_MAX_ATTEMPTS: int = Field(default=5, ge=3, le=8)
@@ -97,6 +120,20 @@ class EpicSettings(AgentConfig):
     CELERY_WORKER_CONCURRENCY: int = Field(default=1)
     CELERY_TASK_TIME_LIMIT: int = Field(default=1200)
     CELERY_TASK_SOFT_TIME_LIMIT: int = Field(default=900)
+
+    @field_validator("GEMINI_API_KEY", mode="before")
+    @classmethod
+    def validate_api_key(cls, v: object) -> object:
+        # Override AgentConfig's mandatory GEMINI_API_KEY validator so GLM-only runs
+        # and module imports do not crash with a misleading Gemini error before
+        # `llm_configuration_error` can report the actual provider mismatch.
+        if v is None:
+            return None
+        if isinstance(v, SecretStr):
+            return v if v.get_secret_value().strip() else None
+        if isinstance(v, str):
+            return v.strip() or None
+        return v
 
     @model_validator(mode="before")
     @classmethod
@@ -178,15 +215,15 @@ class EpicSettings(AgentConfig):
         if provider == "glm" and self.GLM_API_KEY is None:
             return (
                 "Invalid LLM configuration: LLM_PROVIDER=glm but GLM_API_KEY is empty. "
-                "Set GLM_API_KEY in GitHub Actions Secrets, or switch LLM_PROVIDER to gemini "
-                "if you intend to use Gemini/AiHubMix."
+                "Add GLM_API_KEY under GitHub Actions Secrets (not Variables) or in .env, "
+                "or switch LLM_PROVIDER to gemini if you intend to use Gemini/AiHubMix."
             )
 
         if provider == "gemini" and self.GEMINI_API_KEY is None:
             return (
                 "Invalid LLM configuration: LLM_PROVIDER=gemini but GEMINI_API_KEY is empty. "
-                "Set GEMINI_API_KEY in GitHub Actions Secrets, or switch LLM_PROVIDER to glm "
-                "if you intend to use GLM."
+                "Add GEMINI_API_KEY under GitHub Actions Secrets (not Variables) or in .env, "
+                "or set LLM_PROVIDER=glm and configure GLM_API_KEY if you intend to use GLM."
             )
 
         return None

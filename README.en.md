@@ -39,10 +39,12 @@ If you run into an error, please feel free to open an [Issue](https://github.com
 | Auto login | Signs in to your Epic account automatically |
 | Weekly free games discovery | Fetches and identifies currently claimable free titles |
 | Auto claim | Opens product pages and completes the checkout flow |
+| Mobile weekly freebies | Optionally claims the Android / iOS weekly freebies too; independent switches, off by default |
 | Claim result notifications | Optionally sends a Telegram / WXPush (WeChat) run summary |
 | Multi-account support | Optional; single-account behavior is unchanged when not configured |
 | Captcha handling | Supports login captcha and checkout security checks |
-| Scheduled execution | Runs once every Thursday by default on GitHub Actions and can be adjusted |
+| Scheduled execution | Thursdays at 08:20 Pacific by default. Opt into [daily holiday runs](.github/workflows/README.en.md) in December and January with `EPIC_HOLIDAY_DAILY=true` |
+| Aggregated claiming | Optional: claims several weekly freebies in a single checkout (experimental, off by default) |
 
 ---
 
@@ -128,6 +130,17 @@ Optional settings:
 WXPush is independent from Telegram and both can be enabled at once. Because WeChat template title fields are limited (about 20 characters, no newlines), the WXPush title is a dense single-line summary carrying the key counts (for example `Epic 周免领取:新领2/共7款`, `Epic 周免领取:新领2 失败1` on partial failure, or `Epic 周免领取失败:<reason>` on total failure); the content carries the full plain-text game list (run status, weekly games, newly claimed games, and so on). WeChat native popups usually show only the first ~20 characters of the content — tap the template message to open the wxpush `/skin` page for the complete list. If your WeChat template's content field is a strict type, an over-long body can fail the whole send (logged only, never affecting the claim task); Telegram remains available for the full summary. WXPush delivery failures do not affect the claim task; when these settings are absent, the existing behavior is preserved.
 
 If shared cloud IP reputation causes unusually difficult hCaptcha challenges, you may optionally add a `BROWSER_PROXY` Secret. Supported forms are `http://username:password@host:port`, `https://...`, `socks4://...`, and `socks5://...`. Without it, browser networking is unchanged. Proxy quality, trust, and cost remain the user's responsibility.
+
+If you also want to claim Epic's mobile (Android / iOS) weekly freebies, add these under `Variables`:
+
+| Variable | Example | Notes |
+| --- | --- | --- |
+| `EPIC_MOBILE_ANDROID` | `true` | Claims Android weekly freebies; off by default |
+| `EPIC_MOBILE_IOS` | `true` | Claims iOS weekly freebies; off by default |
+
+The two switches can be configured independently. See [Epic's official mobile store information](https://store.epicgames.com/mobile/?lang=en-US) for installation availability by region. Being able to install the store or open a product page does not guarantee that your account can claim the offer. Check manually with your own account before enabling iOS.
+
+PC, Android, and iOS versions of the same game are separate products and must be claimed individually. Mobile offers may open a standalone checkout page rather than an in-page purchase overlay.
 
 If you use `GLM`, start with this set:
 
@@ -225,6 +238,20 @@ Notes:
 > [!IMPORTANT]
 > The workflow `timeout-minutes` defaults to 60, which fits a single account with room to spare. For more accounts, set a repository variable `JOB_TIMEOUT_MINUTES` (Settings -> Secrets and variables -> Actions -> Variables) to roughly 20 minutes per account, or the job may be killed before all accounts finish.
 
+### Aggregated Claiming (optional, experimental)
+
+When several free SKUs are available in the same week (PC and mobile both count), aggregated claiming opens every product page to confirm the item is claimable, then puts them into a **single checkout** — at most one captcha solve and a single order (usually a single receipt email).
+
+| Variable | Example | Notes |
+| --- | --- | --- |
+| `EPIC_AGGREGATE_CLAIM` | `true` | Enables aggregated claiming; defaults to `false` and behaves exactly like per-item claiming when off |
+
+Notes:
+
+- **Owned SKUs are skipped automatically**: Epic rejects the whole order as soon as it contains an item you already own (`offers_ownership_unsatisfied`), so the per-product button check (`Get` / `Add to Cart`) is required.
+- Any failure (button not found, checkout page not ready, confirmation not observed) falls back to per-item claiming, so the outcome matches the non-aggregated behavior at the cost of some extra time.
+- Experimental: verified with two mobile SKUs in a self-hosted environment; combinations of three or more SKUs are still being verified.
+
 ### 3. Run the workflow manually once
 
 - Open the `Actions` page.
@@ -300,6 +327,8 @@ If you want to reproduce the same entrypoint locally, use the repository's built
 4. Run `ENABLE_APSCHEDULER=false uv run app/deploy.py`
 
 `.env`, `.venv`, and `app/volumes/` are already ignored by `.gitignore`, so they will not be committed to GitHub.
+
+Local mobile switches use the same names as the Actions Variables, but must be passed to the process environment. For example: `EPIC_MOBILE_ANDROID=true ENABLE_APSCHEDULER=false uv run app/deploy.py`. If the switches are set only in `.env`, use `ENABLE_APSCHEDULER=false uv run --env-file .env app/deploy.py` to load them and run once.
 
 > [!TIP]
 > If your password or API key contains `$`, `\`, `#`, or `` ` ``, wrap the value in single quotes (e.g. `EPIC_PASSWORD='abc$def'`) so that `python-dotenv` does not treat `$xxx` as variable interpolation and silently drop characters. GitHub Actions Secrets are not affected.
